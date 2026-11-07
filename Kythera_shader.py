@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Kythera Shader",
     "author": "Jideeh",
-    "version": (1, 7, 1),
+    "version": (1, 8, 0),
     "blender": (5, 0, 0),
     "location": "View3D > Sidebar > Kythera",
     "description": "Swap ZZZ shaders for Kythera's ZZZ Shader and carry over textures. "
@@ -1697,6 +1697,58 @@ def _kysh_add_outlines(context, fast):
     return len(done)
 
 
+def _kysh_kythera_suffix(mat, prefix):
+    rest = _kysh_strip_dup(mat.name)[len(prefix):]
+    i = 0
+    while i < len(rest) and (rest[i].isdigit() or rest[i] == "."):
+        i += 1
+    return rest[i:]
+
+
+def _kysh_upgrade_existing(mat, body_src, face_src, obj):
+    if mat is None:
+        return None
+    role = mat.get(_KYSH_ROLE)
+    if role == "eye_shadow":
+        img = _kysh_image_from_node(mat, "Face_D") or _kysh_object_face_image(obj)
+        return _kysh_eye_shadow_material(img)
+    if role == "eye_highlight":
+        src = _kysh_eye_hl_source()
+        if src is None:
+            return None
+        node = _kysh_hl_tex(mat)
+        img = node.image if node is not None else None
+        new = src.copy()
+        new[_KYSH_ROLE] = "eye_highlight"
+        try:
+            new.surface_render_method = 'BLENDED'
+        except (AttributeError, TypeError):
+            pass
+        tex = _kysh_hl_tex(new)
+        if tex is not None and img is not None:
+            tex.image = img
+        return new
+    if role:
+        return None
+    name = mat.name
+    if name.startswith(_KYSH_BODY_PREFIX):
+        if body_src is None:
+            return None
+        images = {sfx: (_kysh_image_from_node(mat, node) or _kysh_find_map_image(mat, sfx))
+                  for sfx, node, _s in _KYSH_BODY_MAPS}
+        return _kysh_build_body(body_src, images, body_src.name + _kysh_kythera_suffix(mat, _KYSH_BODY_PREFIX))
+    if name.startswith(_KYSH_FACE_PREFIX):
+        if face_src is None:
+            return None
+        face_img = _kysh_image_from_node(mat, "Face_D")
+        lightmap = _kysh_find_lightmap_image(mat)
+        new = _kysh_build_face(face_src, face_img, face_src.name + _kysh_kythera_suffix(mat, _KYSH_FACE_PREFIX), lightmap)
+        if mat.get(_KYSH_EYE_TAG):
+            new[_KYSH_EYE_TAG] = True
+        return new
+    return None
+
+
 def _kysh_convert_object(obj, body_src, face_src, cache, raw_folder=None):
     count = 0
     has_face = False
@@ -1705,9 +1757,6 @@ def _kysh_convert_object(obj, body_src, face_src, cache, raw_folder=None):
     for slot in obj.material_slots:
         mat = slot.material
         if mat is None:
-            continue
-        if _kysh_material_is_face(mat):
-            has_face = True
             continue
         if mat in cache:
             new = cache[mat]
@@ -1720,6 +1769,20 @@ def _kysh_convert_object(obj, body_src, face_src, cache, raw_folder=None):
                 count += 1
                 if _kysh_material_is_face(new):
                     has_face = True
+            elif _kysh_material_is_face(mat):
+                has_face = True
+            continue
+        new = _kysh_upgrade_existing(mat, body_src, face_src, obj)
+        if new is not None:
+            cache[mat] = new
+            slot.material = new
+            count += 1
+            if _kysh_material_is_face(new):
+                has_face = True
+            continue
+        if _kysh_material_is_face(mat):
+            cache[mat] = None
+            has_face = True
             continue
         base = _kysh_strip_dup(mat.name)
         new = None
