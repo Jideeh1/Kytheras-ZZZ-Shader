@@ -43,12 +43,26 @@ just click **Import Kythera's Shader**. every mesh in the scene gets converted
 - face \_D is set to premultiplied alpha
 - the eye mat gets split using the vertex colors zzz bakes into the eye mesh (same split the setup wizard does):
   - irises, pupils n sparkles get the face shader
-  - the shadow strip over the eye becomes **Eye Shadow**: face \_D into a Transparent BSDF, thats it
-  - the soft gloss over the iris becomes **Eye Highlights**. it uses `Kythera's ZZZ Eye Highlights` from the shader blend if its in there, otherwise a built in one (face \_D alpha into a color ramp mixing transparent n the face \_D color)
+  - the shadow strip over the eye becomes **Eye Shadow**. it uses `Kythera's ZZZ Eye Shadow` from the shader blend, only falls back to the built in one (face \_D into a Transparent BSDF) if the blend dont have it
+  - the soft gloss over the iris becomes **Eye Highlights**. it uses `Kythera's ZZZ Eye Highlights` from the shader blend if its in there, otherwise a built in one (face \_D alpha into a color ramp mixing transparent n the face \_D color). the ramp's right stop gets set to white on import
+- the face always keeps the model's own lightmap. the blend's packed `Female_Face_Lightmap_02` never sneaks in anymore, n faces that got stuck w it get healed on the next import (borrowed from a sibling face mat if the texture folder is gone)
 - adds a **Kythera Sun**. the toon shading n the face shadow both follow it
 - adds a **Head Direction** empty parented to the head bone so the face shadow moves w the head
 - adds a **Kythera Face Vectors** geo nodes modifier to the face that feeds the sun n head direction to the face shader
 - deletes the HairShadow stencil meshes, they r only useful in game
+
+## light panel
+
+same rig as the Aria n Sunna idol files. on import it gets built next to the character's head (turn that off w **Add on import** in the Light box or in prefs)
+
+- 5 color wheels: **Ambient**, **Lit**, **Shadow**, **SSS**, **Rim**. drag the picker around the wheel for hue n saturation, scale it for brightness
+- 4 sliders: **SSS INT**, **SHADOW**, **RIM BRT**, **RIM COV**
+- **RIM LIGHT** OFF/ON switch
+- the bones go in the character's own armature (body rig, even if the face has its own rig) so u can grab em while posing. the panel follows the head
+- it starts at whatever ur shader values already were, so adding it changes nothing until u touch it
+- reimporting a newer shader rewires the new mats to the panel u already have, it doesnt build a second one
+- **Remove** bakes the current panel colors n sliders into the mats first, so ur lighting stays
+- it sizes itself off the character's height, so rips that come in at 0.01 scale dont get a panel 100x bigger than them
 
 ## outlines
 
@@ -69,6 +83,7 @@ two buttons in the **Outlines** box, both inverted hull, outline color is the \_
 | Reapply To New Objects  | converts stuff u added after                                                          |
 | shader filename + X     | the cached blend. X forgets it so u can pick a newer one                              |
 | Light                   | pick the sun, rotate it, change strength, **Fix Face Lighting** redoes the face setup |
+| Light Panel             | add/rewire, show/hide, jump into pose mode on it, remove (bakes values first)         |
 | Outlines                | add wizard style or fast outlines, body mesh controls for all of them, remove        |
 | Tools                   | select unconverted, purge old mats, fix texture color spaces, clear cache             |
 | Updates                 | check for updates, install, reload addon                                              |

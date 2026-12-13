@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Kythera Shader",
     "author": "Jideeh",
-    "version": (1, 8, 0),
+    "version": (1, 9, 0),
     "blender": (5, 0, 0),
     "location": "View3D > Sidebar > Kythera",
     "description": "Swap ZZZ shaders for Kythera's ZZZ Shader and carry over textures. "
@@ -12,6 +12,8 @@ bl_info = {
 import os
 import re
 import io
+import math
+import colorsys
 import json
 import time
 import shutil
@@ -84,6 +86,7 @@ _K_DELETE, _K_EYE = "DELETE", "EYE"
 _KYSH_EYE_SHADOW = "Eye Shadow"
 _KYSH_EYE_HL = "Eye Highlights"
 _KYSH_EYE_HL_PREFIX = "Kythera's ZZZ Eye Highlights"
+_KYSH_EYE_SHADOW_PREFIX = "Kythera's ZZZ Eye Shadow"
 _KYSH_SRC = {}
 _KYSH_ROLE = "kysh_role"
 _KYSH_OL_GN = "Kythera ZZZ Outlines"
@@ -129,8 +132,8 @@ def _kysh_pick_latest(mats, prefix):
 def _kysh_load_sources(filepath):
     with bpy.data.libraries.load(filepath, link=False) as (data_from, data_to):
         wanted = [m for m in data_from.materials
-                  if m.startswith(_KYSH_FACE_PREFIX) or m.startswith(_KYSH_BODY_PREFIX)
-                  or m.startswith(_KYSH_EYE_HL_PREFIX)]
+                  if m.startswith((_KYSH_FACE_PREFIX, _KYSH_BODY_PREFIX,
+                                   _KYSH_EYE_HL_PREFIX, _KYSH_EYE_SHADOW_PREFIX))]
         data_to.materials = wanted
     appended = [m for m in data_to.materials if m is not None]
     body_mats = [m for m in appended if m.name.startswith(_KYSH_BODY_PREFIX)]
@@ -139,7 +142,49 @@ def _kysh_load_sources(filepath):
     face_src = _kysh_pick_latest(face_mats, _KYSH_FACE_PREFIX)
     hl_mats = [m for m in appended if m.name.startswith(_KYSH_EYE_HL_PREFIX)]
     _KYSH_SRC["eye_hl"] = _kysh_pick_latest(hl_mats, _KYSH_EYE_HL_PREFIX) if hl_mats else None
+    sh_mats = [m for m in appended if m.name.startswith(_KYSH_EYE_SHADOW_PREFIX)]
+    _KYSH_SRC["eye_shadow"] = _kysh_pick_latest(sh_mats, _KYSH_EYE_SHADOW_PREFIX) if sh_mats else None
+    _KYSH_SRC["images"] = _kysh_collect_images(appended)
     return appended, body_src, face_src
+
+
+def _kysh_collect_images(mats):
+    names, paths = set(), set()
+    seen = set()
+    stack = [m.node_tree for m in mats if m.node_tree is not None]
+    while stack:
+        tree = stack.pop()
+        if tree.as_pointer() in seen:
+            continue
+        seen.add(tree.as_pointer())
+        for n in tree.nodes:
+            if n.type == 'TEX_IMAGE' and n.image is not None:
+                names.add(n.image.name)
+                if n.image.filepath:
+                    paths.add(n.image.filepath)
+            elif n.type == 'GROUP' and n.node_tree is not None:
+                stack.append(n.node_tree)
+    return names, paths
+
+
+#the shader blend ships its own packed lightmap, it must never win over the model's own
+def _kysh_is_src_image(img):
+    if img is None:
+        return False
+    names, paths = _KYSH_SRC.get("images") or (set(), set())
+    if img.name in names:
+        return True
+    return img.packed_file is not None and bool(img.filepath) and img.filepath in paths
+
+
+def _kysh_src_alive(key):
+    src = _KYSH_SRC.get(key)
+    try:
+        if src is not None:
+            src.name
+    except ReferenceError:
+        src = None
+    return src
 
 def _kysh_targets(context):
     return [o for o in context.scene.objects if o.type == 'MESH']
@@ -249,12 +294,29 @@ def _kysh_find_lightmap_image(mat):
         seen.add(tree.name)
         for n in tree.nodes:
             if n.type == 'TEX_IMAGE' and n.image is not None:
+                if _kysh_is_src_image(n.image):
+                    continue
                 key = (n.name + n.label + n.image.name).lower().replace(" ", "").replace("_", "")
-                if "lightmap" in key and "outline" not in key:
+                if ("lightmap" in key and "outline" not in key) or _kysh_feeds_closure(n):
                     return n.image
             elif n.type == 'GROUP' and n.node_tree is not None:
                 stack.append(n.node_tree)
     return None
+
+
+def _kysh_feeds_closure(node):
+    return any(l.to_node.bl_idname == 'NodeClosureOutput' for o in node.outputs for l in o.links)
+
+
+def _kysh_direct_lightmap_nodes(tree):
+    out = []
+    for n in tree.nodes:
+        if n.type != 'TEX_IMAGE' or n.name == "Face_D" or n.label == "Face_D":
+            continue
+        name = n.image.name.lower().replace("_", "").replace(" ", "") if n.image is not None else ""
+        if _kysh_feeds_closure(n) or "lightmap" in name:
+            out.append(n)
+    return out
 
 
 def _kysh_set_colorspace(img, suffix):
@@ -335,6 +397,12 @@ def _kysh_apply_lightmap(new_mat, lightmap_img):
     if lightmap_img is None:
         return
     _kysh_set_colorspace(lightmap_img, "_LM")
+    #v2.1 yeeted the lightmap out the nested group into a closure on the mat itself, so the old path found nothin n the blend's lightmap stayed. sus
+    direct = _kysh_direct_lightmap_nodes(new_mat.node_tree)
+    if direct:
+        for n in direct:
+            n.image = lightmap_img
+        return
     face_group_node = _kysh_find_group(new_mat)
     if face_group_node is None or face_group_node.node_tree is None:
         return
@@ -436,6 +504,11 @@ def _kysh_fix_eye_transparent(mat):
 
 
 def _kysh_eye_shadow_material(face_img):
+    src = _kysh_src_alive("eye_shadow")
+    if src is not None:
+        src[_KYSH_ROLE] = "eye_shadow"
+        return src
+    #no Eye Shadow mat in the blend?? fine we cook our own like the old days
     for m in bpy.data.materials:
         if m.get(_KYSH_ROLE) != "eye_shadow" or m.node_tree is None:
             continue
@@ -478,39 +551,37 @@ def _kysh_hl_tex(mat):
 
 def _kysh_eye_hl_material(face_img):
     for m in bpy.data.materials:
-        if m.get(_KYSH_ROLE) != "eye_highlight":
+        #users check skips the old one a reimport just swapped out, else it sneaks back in as an extra slot
+        if m.get(_KYSH_ROLE) != "eye_highlight" or m.users == 0:
             continue
         tex = _kysh_hl_tex(m)
         if tex is not None and tex.image == face_img:
             return m
-    src = _KYSH_SRC.get("eye_hl")
-    try:
-        if src is not None:
-            src.name
-    except ReferenceError:
-        src = None
+    src = _kysh_eye_hl_source()
     if src is not None:
         mat = src if src.get(_KYSH_ROLE) != "eye_highlight" and src.users == 0 else src.copy()
-        mat[_KYSH_ROLE] = "eye_highlight"
-        try:
-            mat.surface_render_method = 'BLENDED'
-        except (AttributeError, TypeError):
-            pass
-        tex = _kysh_hl_tex(mat)
-        if tex is not None:
-            tex.image = face_img
-        return mat
+        return _kysh_eye_hl_prepare(mat, face_img)
     return None
 
 
-def _kysh_eye_hl_source():
-    src = _KYSH_SRC.get("eye_hl")
+def _kysh_eye_hl_prepare(mat, face_img):
+    mat[_KYSH_ROLE] = "eye_highlight"
     try:
-        if src is not None:
-            src.name
-    except ReferenceError:
-        src = None
-    return src
+        mat.surface_render_method = 'BLENDED'
+    except (AttributeError, TypeError):
+        pass
+    tex = _kysh_hl_tex(mat)
+    if tex is not None and face_img is not None:
+        tex.image = face_img
+    if mat.node_tree is not None:
+        for n in mat.node_tree.nodes:
+            if n.type == 'VALTORGB' and len(n.color_ramp.elements):
+                max(n.color_ramp.elements, key=lambda e: e.position).color = (1.0, 1.0, 1.0, 1.0)
+    return mat
+
+
+def _kysh_eye_hl_source():
+    return _kysh_src_alive("eye_hl")
 
 
 def _kysh_eye_fallback_material(obj):
@@ -586,6 +657,22 @@ def _kysh_split_eyes(obj):
         me.polygons.foreach_set("material_index", mi)
         me.update()
     return changed
+
+
+#eyebrows n eyes share the face's lightmap, so if one of em lost it just borrow from the homie
+def _kysh_object_lightmap(obj):
+    if obj is None:
+        return None
+    for slot in obj.material_slots:
+        m = slot.material
+        if m is None or m.get(_KYSH_ROLE):
+            continue
+        base = _kysh_strip_dup(m.name)
+        if _kysh_material_is_face(m) or base == _KYSH_FACE_MATERIAL or "face" in base.lower():
+            img = _kysh_find_lightmap_image(m)
+            if img is not None:
+                return img
+    return None
 
 
 def _kysh_object_face_image(obj):
@@ -738,7 +825,8 @@ def _kysh_classify_raw(mat, shader):
         return _K_HIDE
     if s.endswith("eye") or (not s and (base.endswith("_eye") or base.endswith("_eye_ui"))):
         return _K_EYE
-    if "uiface" in s or s.endswith("face") or "_face" in base or "eyebrow" in base or "brow" in base:
+    #billy's robot face runs the regular body shader, so the name only gets a vote when the json didnt name a shader
+    if "uiface" in s or s.endswith("face") or (not s and ("_face" in base or "brow" in base)):
         return _K_FACE
     return _K_BODY
 
@@ -811,7 +899,8 @@ def _kysh_image_by_stem(stem, mat=None):
         for node in mat.node_tree.nodes:
             if node.type == 'TEX_IMAGE' and node.image is not None and _kysh_img_base(node.image).lower() == want:
                 return node.image
-    hits = [img for img in bpy.data.images if img.type == 'IMAGE' and _kysh_img_base(img).lower() == want]
+    hits = [img for img in bpy.data.images
+            if img.type == 'IMAGE' and _kysh_img_base(img).lower() == want and not _kysh_is_src_image(img)]
     for img in hits:
         if img.packed_file is not None or (img.filepath and os.path.isfile(bpy.path.abspath(img.filepath))):
             return img
@@ -861,7 +950,7 @@ def _kysh_fill_siblings(images, mat=None, folder=None):
 def _kysh_lightmap_from_data():
     for img in bpy.data.images:
         key = img.name.lower().replace(" ", "").replace("_", "")
-        if "facelightmap" in key:
+        if "facelightmap" in key and not _kysh_is_src_image(img):
             return img
     return None
 
@@ -1705,6 +1794,14 @@ def _kysh_kythera_suffix(mat, prefix):
     return rest[i:]
 
 
+def _kysh_ver_of(name, prefix):
+    rest = _kysh_strip_dup(name)[len(prefix):]
+    i = 0
+    while i < len(rest) and (rest[i].isdigit() or rest[i] == "."):
+        i += 1
+    return rest[:i]
+
+
 def _kysh_upgrade_existing(mat, body_src, face_src, obj):
     if mat is None:
         return None
@@ -1718,21 +1815,12 @@ def _kysh_upgrade_existing(mat, body_src, face_src, obj):
             return None
         node = _kysh_hl_tex(mat)
         img = node.image if node is not None else None
-        new = src.copy()
-        new[_KYSH_ROLE] = "eye_highlight"
-        try:
-            new.surface_render_method = 'BLENDED'
-        except (AttributeError, TypeError):
-            pass
-        tex = _kysh_hl_tex(new)
-        if tex is not None and img is not None:
-            tex.image = img
-        return new
+        return _kysh_eye_hl_prepare(src.copy(), img)
     if role:
         return None
     name = mat.name
     if name.startswith(_KYSH_BODY_PREFIX):
-        if body_src is None:
+        if body_src is None or _kysh_ver_of(name, _KYSH_BODY_PREFIX) == _kysh_ver_of(body_src.name, _KYSH_BODY_PREFIX):
             return None
         images = {sfx: (_kysh_image_from_node(mat, node) or _kysh_find_map_image(mat, sfx))
                   for sfx, node, _s in _KYSH_BODY_MAPS}
@@ -1740,8 +1828,13 @@ def _kysh_upgrade_existing(mat, body_src, face_src, obj):
     if name.startswith(_KYSH_FACE_PREFIX):
         if face_src is None:
             return None
+        lightmap = (_kysh_find_lightmap_image(mat) or _kysh_object_lightmap(obj)
+                    or _kysh_load_image(_kysh_find_lightmap_file(_kysh_search_dirs(_kysh_material_dir(mat)))))
+        if _kysh_ver_of(name, _KYSH_FACE_PREFIX) == _kysh_ver_of(face_src.name, _KYSH_FACE_PREFIX):
+            #same version so no rebuild, but still heal mats that got stuck w the blend's lightmap
+            _kysh_apply_lightmap(mat, lightmap)
+            return None
         face_img = _kysh_image_from_node(mat, "Face_D")
-        lightmap = _kysh_find_lightmap_image(mat)
         new = _kysh_build_face(face_src, face_img, face_src.name + _kysh_kythera_suffix(mat, _KYSH_FACE_PREFIX), lightmap)
         if mat.get(_KYSH_EYE_TAG):
             new[_KYSH_EYE_TAG] = True
@@ -1797,7 +1890,7 @@ def _kysh_convert_object(obj, body_src, face_src, cache, raw_folder=None):
             _kysh_fill_siblings(images, mat, _kysh_material_dir(mat) or raw_folder)
             new = _kysh_build_body(body_src, images, body_src.name + _KYSH_BODY_MATERIALS[base])
         elif base == _KYSH_FACE_MATERIAL and face_src is not None:
-            lightmap = _kysh_find_lightmap_image(mat)
+            lightmap = _kysh_find_lightmap_image(mat) or _kysh_object_lightmap(obj)
             if lightmap is None:
                 lightmap = _kysh_load_image(_kysh_find_lightmap_file(_kysh_search_dirs(_kysh_material_dir(mat))))
             new = _kysh_build_face(face_src, _kysh_image_from_node(mat, "Face_D") or _kysh_find_map_image(mat, "_D"),
@@ -1808,7 +1901,15 @@ def _kysh_convert_object(obj, body_src, face_src, cache, raw_folder=None):
             folder = _kysh_material_dir(mat) or raw_folder
             kind, images, lightmap = _kysh_raw_images(mat, folder)
             label = " (%s)" % _kysh_pretty(mat.name)
-            if kind == _K_FACE and face_src is not None:
+            low = base.lower().replace("_", "")
+            #some rips ship eye shadow n highlights as their own mats w the eye shader, so the name decides not the shader
+            if kind == _K_EYE and "eyeshadow" in low:
+                new = _kysh_eye_shadow_material(images.get("_D"))
+            elif kind == _K_EYE and ("eyehi" in low or "eyehighlight" in low):
+                new = _kysh_eye_hl_material(images.get("_D"))
+            if new is not None:
+                pass
+            elif kind == _K_FACE and face_src is not None:
                 new = _kysh_build_face(face_src, images.get("_D"), face_src.name + label, lightmap)
             elif kind == _K_EYE and face_src is not None:
                 new = _kysh_build_face(face_src, images.get("_D"), face_src.name + label, lightmap)
@@ -1882,6 +1983,15 @@ def _kysh_cleanup(appended):
                 bpy.data.materials.remove(mt)
         except ReferenceError:
             continue
+    for mt in list(bpy.data.materials):
+        if mt.users == 0 and mt.get(_KYSH_ROLE) in ("eye_shadow", "eye_highlight"):
+            bpy.data.materials.remove(mt)
+    for prefix in (_KYSH_EYE_SHADOW_PREFIX, _KYSH_EYE_HL_PREFIX):
+        for mt in list(bpy.data.materials):
+            if mt.name.startswith(prefix) and _KYSH_DUP.search(mt.name) and mt.get(_KYSH_ROLE):
+                base = _kysh_strip_dup(mt.name)
+                if bpy.data.materials.get(base) is None:
+                    mt.name = base
 
 
 def _kysh_apply_from_file(context, filepath, objs=None, raw_folder=None):
@@ -1897,6 +2007,19 @@ def _kysh_apply_from_file(context, filepath, objs=None, raw_folder=None):
     total, faces = _kysh_convert_targets(context, objs, body_src, face_src, raw_folder)
     _kysh_fix_all_colorspaces()
     _kysh_scene_setup(context)
+    _KYSH_LAST["lp"], _KYSH_LAST["lp_err"] = 0, ""
+    alive = []
+    for o in objs:
+        try:
+            if o.name in bpy.data.objects:
+                alive.append(o)
+        except ReferenceError:
+            continue
+    try:
+        _KYSH_LAST["lp"] = _kysh_lp_setup(context, alive, create=_kysh_lp_auto())
+    except (RuntimeError, KeyError, AttributeError, TypeError) as e:
+        #the shaders already landed fine, a cursed rig shudnt take the whole import down w it
+        _KYSH_LAST["lp_err"] = str(e)
     _kysh_cleanup(appended)
     _kysh_set_cached(context, filepath)
     return total, faces, None
@@ -1947,11 +2070,753 @@ def _kysh_clear_cached(context):
             pass
 
 
+#light panel, same rig as in the Aria n Sunna idol files
+#bones live in the char's own armature so u can grab em while posing, no rig swapping
+
+_KYSH_LP_GROUP = "Light Panel Controls"
+_KYSH_LP_NODE = "Light Panel"
+_KYSH_LP_PANEL = "LP_Panel"
+_KYSH_LP_BCOLL = "Light Panel"
+_KYSH_LP_BCOLL_EXTRA = "Light Panel Extras"
+_KYSH_LP_WGT_COLL = "Light Panel Widgets"
+_KYSH_LP_WHEEL_MAT = "LP_ColorWheel"
+_KYSH_LP_WHEEL_MESH = "LP_ColorWheel"
+_KYSH_LP_ATTR = "LP_Color"
+_KYSH_LP_RADIUS = 0.042
+_KYSH_LP_SLIDE = 0.15
+_KYSH_LP_SWITCH = 0.04
+_KYSH_LP_REF_H = 1.186
+_KYSH_LP_UNIT_PROP = "kysh_lp_unit"
+#offset from the head bone to LP_Panel, lifted from Aria's rig
+_KYSH_LP_OFFSET = (-0.7217, -0.0139, -0.185)
+_KYSH_LP_WHEEL_Y = 0.215
+_KYSH_LP_WHEELS = (
+    ("Ambient", "AMBIENT", "Ambient Tint", -0.22),
+    ("Lit", "LIT", "Lit Tint", -0.11),
+    ("Shadow", "SHADOW", "Shadow Tint", 0.0),
+    ("FakeSSS", "SSS", "Fake SSS Color", 0.11),
+    ("RimLight", "RIM", "Rim Light Color", 0.22),
+)
+_KYSH_LP_SLIDERS = (
+    ("SSSIntensity", "SSS INT", "Fake SSS Intensity", -0.17, 0.094),
+    ("ShadowIntensity", "SHADOW", "Shadow Intensity", -0.17, 0.056),
+    ("RimBrightness", "RIM BRT", "Rim Light Brightness", 0.10, 0.094),
+    ("RimCoverage", "RIM COV", "Rim Light Coverage", 0.10, 0.056),
+)
+_KYSH_LP_TOGGLE = ("RimToggle", "Enable Rim Light", 0.06, 0.016)
+
+
+def _kysh_lp_bone_names():
+    names = [_KYSH_LP_PANEL]
+    for key, _l, _s, _x in _KYSH_LP_WHEELS:
+        names += ["LP_Anchor_" + key, "LP_" + key]
+    names += ["LP_" + s[0] for s in _KYSH_LP_SLIDERS]
+    names.append("LP_" + _KYSH_LP_TOGGLE[0])
+    return names
+
+
+def _kysh_lp_has(arm):
+    return arm is not None and arm.type == 'ARMATURE' and _KYSH_LP_PANEL in arm.data.bones
+
+
+def _kysh_lp_head_bone(arm):
+    if "DEF-spine.006" in arm.data.bones:
+        return "DEF-spine.006"
+    return _kysh_find_head_bone(arm)
+
+
+def _kysh_arm_scale(arm):
+    s = arm.matrix_world.to_scale()
+    s = (abs(s.x) + abs(s.y) + abs(s.z)) / 3.0
+    return s if s > 1e-6 else 1.0
+
+
+#some fbx come in at 0.01 scale w a 2cm tall billy, so the panel sizes off the rig's height instead of trusting meters
+#weapon bones hang below the floor on half these rigs so we measure head to feet, not the whole bbox
+def _kysh_lp_calc_unit(arm):
+    mw = arm.matrix_world
+    bones = arm.data.bones
+    head = bones.get(_kysh_lp_head_bone(arm) or "")
+    if head is None:
+        return 1.0 / _kysh_arm_scale(arm)
+    #toes first cuz seed's mech got its own "foot" bones way under the floor
+    feet = ([b for b in bones if "toe" in b.name.lower()]
+            or [b for b in bones if "foot" in b.name.lower()] or list(bones))
+    zs = [(mw @ b.head_local).z for b in feet if not b.name.startswith("LP_")]
+    h = (mw @ head.head_local).z - min(zs) if zs else 0.0
+    size = h / _KYSH_LP_REF_H if h > 1e-6 else 1.0
+    return size / _kysh_arm_scale(arm)
+
+
+#armature units per panel unit, frozen on LP_Panel so rescaling the rig later dont desync the drivers
+def _kysh_lp_unit(arm):
+    pb = arm.pose.bones.get(_KYSH_LP_PANEL) if arm.pose is not None else None
+    if pb is not None:
+        return float(pb.get(_KYSH_LP_UNIT_PROP, 1.0))
+    return _kysh_lp_calc_unit(arm)
+
+
+def _kysh_lp_world(arm):
+    return _kysh_lp_unit(arm) * _kysh_arm_scale(arm)
+
+
+def _kysh_wire_add(V, E, pts, closed=True):
+    base = len(V)
+    V.extend((x, y, 0.0) for x, y in pts)
+    n = len(pts)
+    E.extend((base + i, base + (i + 1) % n) for i in range(n if closed else n - 1))
+
+
+def _kysh_wire_circle(r, n=24, cx=0.0, cy=0.0):
+    return [(cx + r * math.cos(2 * math.pi * i / n), cy + r * math.sin(2 * math.pi * i / n)) for i in range(n)]
+
+
+def _kysh_wire_rrect(cx, cy, w, h, r, seg=5):
+    pts = []
+    corners = ((cx + w / 2 - r, cy + h / 2 - r, 0), (cx - w / 2 + r, cy + h / 2 - r, 90),
+               (cx - w / 2 + r, cy - h / 2 + r, 180), (cx + w / 2 - r, cy - h / 2 + r, 270))
+    for qx, qy, a0 in corners:
+        for i in range(seg + 1):
+            a = math.radians(a0 + 90.0 * i / seg)
+            pts.append((qx + r * math.cos(a), qy + r * math.sin(a)))
+    return pts
+
+
+#text outlines via blender's built in font, fill NONE so we only get the edges for a wire widget
+def _kysh_wire_text(V, E, txt, x, y, size, align='CENTER'):
+    cu = bpy.data.curves.new("kysh_lp_txt", 'FONT')
+    cu.body = txt
+    cu.size = size
+    cu.align_x = align
+    cu.align_y = 'CENTER'
+    cu.fill_mode = 'NONE'
+    cu.resolution_u = 2
+    cu.space_character = 1.15
+    ob = bpy.data.objects.new("kysh_lp_txt", cu)
+    try:
+        me = bpy.data.meshes.new_from_object(ob)
+    except RuntimeError:
+        me = None
+    if me is not None:
+        base = len(V)
+        V.extend((v.co.x + x, v.co.y + y, 0.0) for v in me.vertices)
+        E.extend((base + e.vertices[0], base + e.vertices[1]) for e in me.edges)
+        bpy.data.meshes.remove(me)
+    bpy.data.objects.remove(ob)
+    bpy.data.curves.remove(cu)
+
+
+def _kysh_lp_panel_wire():
+    V, E = [], []
+    _kysh_wire_add(V, E, (
+        (-0.07, 0.30), (-0.056, 0.328), (0.056, 0.328), (0.07, 0.30), (0.265, 0.30), (0.285, 0.28),
+        (0.285, 0.008), (0.265, -0.012), (-0.265, -0.012), (-0.285, 0.008), (-0.285, 0.28), (-0.265, 0.30)))
+    _kysh_wire_text(V, E, "LIGHT", 0.0, 0.314, 0.019)
+    for _k, label, _s, x in _KYSH_LP_WHEELS:
+        _kysh_wire_add(V, E, _kysh_wire_circle(0.045, 48, x, _KYSH_LP_WHEEL_Y))
+        for i in range(12):
+            a = math.radians(i * 30)
+            r0, r1 = (0.047, 0.056) if i % 3 == 0 else (0.049, 0.054)
+            _kysh_wire_add(V, E, ((x + r0 * math.cos(a), _KYSH_LP_WHEEL_Y + r0 * math.sin(a)),
+                                  (x + r1 * math.cos(a), _KYSH_LP_WHEEL_Y + r1 * math.sin(a))), closed=False)
+        _kysh_wire_text(V, E, label, x, 0.151, 0.014)
+    x = -0.265
+    while x < 0.265:
+        _kysh_wire_add(V, E, ((x, 0.1225), (min(x + 0.008, 0.265), 0.1225)), closed=False)
+        x += 0.016
+    for _k, label, _s, sx, sy in _KYSH_LP_SLIDERS:
+        lx = -0.265 if sx < 0 else 0.015
+        _kysh_wire_text(V, E, label, lx, sy, 0.014, align='LEFT')
+        _kysh_wire_add(V, E, _kysh_wire_rrect(sx + 0.075, sy, 0.161, 0.0058, 0.0029))
+    _key, _sock, tx, ty = _KYSH_LP_TOGGLE
+    _kysh_wire_text(V, E, "RIM LIGHT", tx - 0.03, ty, 0.014, align='RIGHT')
+    _kysh_wire_add(V, E, _kysh_wire_rrect(tx + 0.02, ty, 0.083, 0.0254, 0.005))
+    _kysh_wire_add(V, E, ((tx + 0.02, ty + 0.0127), (tx + 0.02, ty - 0.0127)), closed=False)
+    _kysh_wire_text(V, E, "OFF", tx, ty, 0.011)
+    _kysh_wire_text(V, E, "ON", tx + 0.04, ty, 0.011)
+    return V, E
+
+
+def _kysh_lp_widget(name, builder):
+    ob = bpy.data.objects.get(name)
+    if ob is not None and ob.type == 'MESH':
+        return ob
+    V, E = builder()
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(V, E, [])
+    me.update()
+    ob = bpy.data.objects.new(name, me)
+    coll = bpy.data.collections.get(_KYSH_LP_WGT_COLL)
+    if coll is None:
+        coll = bpy.data.collections.new(_KYSH_LP_WGT_COLL)
+        coll.hide_viewport = True
+        coll.hide_render = True
+    coll.objects.link(ob)
+    return ob
+
+
+def _kysh_lp_widgets():
+    def single(pts):
+        def build():
+            V, E = [], []
+            _kysh_wire_add(V, E, pts)
+            return V, E
+        return build
+    return {
+        "panel": _kysh_lp_widget("LP_WGT_Panel", _kysh_lp_panel_wire),
+        "picker": _kysh_lp_widget("LP_WGT_Picker", single(_kysh_wire_circle(0.0055))),
+        "knob": _kysh_lp_widget("LP_WGT_Knob", single(_kysh_wire_circle(0.0065))),
+        "switch": _kysh_lp_widget("LP_WGT_Switch", single(_kysh_wire_rrect(0.0, 0.0, 0.036, 0.018, 0.009, 6))),
+    }
+
+
+def _kysh_lp_wheel_mesh():
+    me = bpy.data.meshes.get(_KYSH_LP_WHEEL_MESH)
+    if me is not None and _KYSH_LP_ATTR in me.color_attributes:
+        return me
+    rings, segs = 28, 48
+    V, F, C = [(0.0, 0.0, 0.0)], [], [(1.0, 1.0, 1.0, 1.0)]
+    for ri in range(1, rings + 1):
+        s = ri / rings
+        for si in range(segs):
+            a = 2 * math.pi * si / segs
+            V.append((s * _KYSH_LP_RADIUS * math.cos(a), s * _KYSH_LP_RADIUS * math.sin(a), 0.0))
+            C.append(colorsys.hsv_to_rgb(si / segs, s, 1.0) + (1.0,))
+    for si in range(segs):
+        F.append((0, 1 + si, 1 + (si + 1) % segs))
+    for ri in range(1, rings):
+        a0, b0 = 1 + (ri - 1) * segs, 1 + ri * segs
+        for si in range(segs):
+            sn = (si + 1) % segs
+            F.append((a0 + si, b0 + si, b0 + sn, a0 + sn))
+    me = bpy.data.meshes.new(_KYSH_LP_WHEEL_MESH)
+    me.from_pydata(V, [], F)
+    attr = me.color_attributes.new(_KYSH_LP_ATTR, 'FLOAT_COLOR', 'POINT')
+    attr.data.foreach_set("color", [c for col in C for c in col])
+    me.update()
+    me.materials.append(_kysh_lp_wheel_material())
+    return me
+
+
+def _kysh_lp_wheel_material():
+    mat = bpy.data.materials.get(_KYSH_LP_WHEEL_MAT)
+    if mat is not None:
+        return mat
+    mat = bpy.data.materials.new(_KYSH_LP_WHEEL_MAT)
+    nt = _kysh_mat_tree(mat)
+    nt.nodes.clear()
+    at = _kysh_new_node(nt, 'ShaderNodeAttribute', (-400, 0))
+    at.attribute_name = _KYSH_LP_ATTR
+    em = _kysh_new_node(nt, 'ShaderNodeEmission', (-150, 0))
+    out = _kysh_new_node(nt, 'ShaderNodeOutputMaterial', (100, 0))
+    nt.links.new(at.outputs["Color"], em.inputs["Color"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    return mat
+
+
+def _kysh_lp_in_edit(context, arm, fn):
+    vl = context.view_layer
+    if arm.name not in vl.objects or arm.library is not None or arm.data.library is not None:
+        return False
+    prev = vl.objects.active
+    prev_mode = prev.mode if prev is not None else 'OBJECT'
+    if prev is not None and prev.mode != 'OBJECT':
+        bpy.ops.object.mode_set(mode='OBJECT')
+    hidden, hide_vp = arm.hide_get(), arm.hide_viewport
+    arm.hide_viewport = False
+    arm.hide_set(False)
+    vl.objects.active = arm
+    bpy.ops.object.mode_set(mode='EDIT')
+    try:
+        fn(arm.data.edit_bones)
+    finally:
+        bpy.ops.object.mode_set(mode='OBJECT')
+        arm.hide_set(hidden)
+        arm.hide_viewport = hide_vp
+        vl.objects.active = prev
+        if prev is not None and prev_mode in ('POSE', 'EDIT') and prev == arm:
+            try:
+                bpy.ops.object.mode_set(mode=prev_mode)
+            except RuntimeError:
+                pass
+    return True
+
+
+def _kysh_lp_bones(arm, k):
+    head = _kysh_lp_head_bone(arm)
+    w = k * _kysh_arm_scale(arm)
+    mw = arm.matrix_world
+    inv = mw.inverted()
+    origin = mw @ arm.data.bones[head].head_local + Vector(_KYSH_LP_OFFSET) * w
+    up = (inv.to_3x3() @ Vector((0.0, 0.0, 1.0))).normalized()
+    back = inv.to_3x3() @ Vector((0.0, -1.0, 0.0))
+
+    def make(ebs, name, x, y, length, parent):
+        eb = ebs.get(name) or ebs.new(name)
+        eb.head = inv @ (origin + Vector((x, 0.0, y)) * w)
+        eb.tail = eb.head + up * length * k
+        eb.align_roll(back)
+        eb.use_deform = False
+        eb.use_connect = False
+        eb.parent = parent
+        return eb
+
+    def build(ebs):
+        panel = make(ebs, _KYSH_LP_PANEL, 0.0, 0.0, 0.08, ebs.get(head))
+        for key, _l, _s, x in _KYSH_LP_WHEELS:
+            make(ebs, "LP_Anchor_" + key, x, _KYSH_LP_WHEEL_Y, 0.01, panel)
+            make(ebs, "LP_" + key, x, _KYSH_LP_WHEEL_Y, 0.02, panel)
+        for key, _l, _s, x, y in _KYSH_LP_SLIDERS:
+            make(ebs, "LP_" + key, x, y, 0.02, panel)
+        key, _s, x, y = _KYSH_LP_TOGGLE
+        make(ebs, "LP_" + key, x, y, 0.02, panel)
+    return build
+
+
+def _kysh_lp_bcoll(arm, name, visible):
+    bc = arm.data.collections_all.get(name)
+    if bc is None:
+        bc = arm.data.collections.new(name)
+        bc.is_visible = visible
+    return bc
+
+
+def _kysh_lp_limit(pb, ctype, name, **kw):
+    c = pb.constraints.get(name)
+    if c is None or c.type != ctype:
+        c = pb.constraints.new(ctype)
+        c.name = name
+    for key, val in kw.items():
+        setattr(c, key, val)
+    return c
+
+
+def _kysh_lp_pose(arm, widgets):
+    k = _kysh_lp_unit(arm)
+    main = _kysh_lp_bcoll(arm, _KYSH_LP_BCOLL, True)
+    extra = _kysh_lp_bcoll(arm, _KYSH_LP_BCOLL_EXTRA, False)
+    pbs = arm.pose.bones
+
+    def style(pb, shape, theme, coll):
+        coll.assign(pb.bone)
+        pb.custom_shape = shape
+        pb.use_custom_shape_bone_size = False
+        pb.custom_shape_scale_xyz = (k, k, k)
+        if hasattr(pb, "custom_shape_wire_width"):
+            pb.custom_shape_wire_width = 1.6
+        pb.rotation_mode = 'XYZ'
+        pb.lock_rotation = (True, True, True)
+        if theme == 'CUSTOM':
+            pb.color.palette = 'CUSTOM'
+            pb.color.custom.normal = (0.851, 0.851, 0.851)
+            pb.color.custom.select = (1.0, 1.0, 1.0)
+            pb.color.custom.active = (1.0, 1.0, 1.0)
+        elif theme:
+            pb.color.palette = theme
+
+    pb = pbs[_KYSH_LP_PANEL]
+    style(pb, widgets["panel"], 'CUSTOM', main)
+    pb.lock_location = pb.lock_scale = (True, True, True)
+    pb.lock_rotation_w = True
+    axes = dict(use_min_x=True, use_max_x=True, use_min_y=True, use_max_y=True, use_min_z=True, use_max_z=True,
+                owner_space='LOCAL', use_transform_limit=True)
+    _kysh_lp_limit(pb, 'LIMIT_LOCATION', "LP_PinLoc", **axes)
+    _kysh_lp_limit(pb, 'LIMIT_SCALE', "LP_PinScale", min_x=1, max_x=1, min_y=1, max_y=1, min_z=1, max_z=1, **axes)
+    _kysh_lp_limit(pb, 'LIMIT_ROTATION', "LP_PinRot", use_limit_x=True, use_limit_y=True, use_limit_z=True,
+                   owner_space='LOCAL')
+
+    for key, _l, _s, _x in _KYSH_LP_WHEELS:
+        anchor = pbs["LP_Anchor_" + key]
+        extra.assign(anchor.bone)
+        main.unassign(anchor.bone)
+        anchor.lock_location = (True, True, True)
+        pb = pbs["LP_" + key]
+        style(pb, widgets["picker"], 'THEME09', main)
+        pb.lock_location = (False, False, True)
+        _kysh_lp_limit(pb, 'LIMIT_DISTANCE', "Limit Distance", target=arm, subtarget=anchor.name,
+                       distance=_KYSH_LP_RADIUS * _kysh_lp_world(arm), limit_mode='LIMITDIST_INSIDE',
+                       use_transform_limit=True)
+        _kysh_lp_limit(pb, 'LIMIT_SCALE', "Limit Scale", min_x=0, max_x=2, min_y=0, max_y=2, min_z=0, max_z=2,
+                       use_min_x=True, use_max_x=True, use_min_y=True, use_max_y=True, use_min_z=True,
+                       use_max_z=True, owner_space='LOCAL', use_transform_limit=True)
+    sliders = [(s[0], widgets["knob"], 'THEME09', _KYSH_LP_SLIDE) for s in _KYSH_LP_SLIDERS]
+    sliders.append((_KYSH_LP_TOGGLE[0], widgets["switch"], 'THEME01', _KYSH_LP_SWITCH))
+    for key, shape, theme, reach in sliders:
+        pb = pbs["LP_" + key]
+        style(pb, shape, theme, main)
+        pb.lock_location = (False, True, True)
+        pb.lock_scale = (True, True, True)
+        _kysh_lp_limit(pb, 'LIMIT_LOCATION', "Limit Location", use_min_x=True, use_max_x=True,
+                       max_x=reach * k, owner_space='LOCAL', use_transform_limit=True)
+
+
+def _kysh_lp_wheels(context, arm):
+    me = _kysh_lp_wheel_mesh()
+    k = _kysh_lp_unit(arm)
+    coll = _kysh_lp_collection(context, arm)
+    for key, _l, _s, _x in _KYSH_LP_WHEELS:
+        bone = "LP_Anchor_" + key
+        ob = next((o for o in arm.children if o.parent_type == 'BONE' and o.parent_bone == bone), None)
+        if ob is None:
+            ob = bpy.data.objects.new("LP_Wheel_" + key, me)
+            coll.objects.link(ob)
+            ob.parent = arm
+            ob.parent_type = 'BONE'
+            ob.parent_bone = bone
+        ob.matrix_parent_inverse.identity()
+        ob.location = (0.0, -0.01 * k, -0.004 * k)
+        ob.rotation_euler = (0.0, 0.0, 0.0)
+        ob.scale = (k, k, k)
+        ob.hide_render = True
+        ob.hide_select = True
+
+
+def _kysh_lp_collection(context, arm):
+    name = "%s Light Panel" % arm.name
+    coll = bpy.data.collections.get(name)
+    if coll is None:
+        coll = bpy.data.collections.new(name)
+        parent = arm.users_collection[0] if arm.users_collection else context.scene.collection
+        parent.children.link(coll)
+    wgt = bpy.data.collections.get(_KYSH_LP_WGT_COLL)
+    if wgt is not None and wgt.name not in coll.children:
+        for c in bpy.data.collections:
+            if wgt.name in c.children:
+                break
+        else:
+            coll.children.link(wgt)
+    return coll
+
+
+def _kysh_lp_group(arm):
+    for g in bpy.data.node_groups:
+        if not g.name.startswith(_KYSH_LP_GROUP) or g.animation_data is None:
+            continue
+        for fc in g.animation_data.drivers:
+            if any(t.id == arm for v in fc.driver.variables for t in v.targets):
+                return g
+    return None
+
+
+def _kysh_lp_driver(g, path, idx, arm, expr, chans):
+    fc = g.driver_add(path, idx) if idx >= 0 else g.driver_add(path)
+    drv = fc.driver
+    drv.type = 'SCRIPTED'
+    for v in list(drv.variables):
+        drv.variables.remove(v)
+    for vname, bone, ttype in chans:
+        var = drv.variables.new()
+        var.name = vname
+        var.type = 'TRANSFORMS'
+        t = var.targets[0]
+        t.id = arm
+        t.bone_target = bone
+        t.transform_type = ttype
+        t.transform_space = 'LOCAL_SPACE'
+    drv.expression = expr
+
+
+def _kysh_lp_build_group(arm):
+    k = _kysh_lp_unit(arm)
+    name = _KYSH_LP_GROUP if bpy.data.node_groups.get(_KYSH_LP_GROUP) is None else "%s (%s)" % (_KYSH_LP_GROUP, arm.name)
+    g = bpy.data.node_groups.new(name, 'ShaderNodeTree')
+    gout = _kysh_new_node(g, 'NodeGroupOutput', (400, 0))
+    y = 300
+    for key, _l, sock, _x in _KYSH_LP_WHEELS:
+        g.interface.new_socket(sock, in_out='OUTPUT', socket_type='NodeSocketColor')
+        n = _kysh_new_node(g, 'ShaderNodeCombineColor', (0, y))
+        n.mode = 'HSV'
+        n.name = "HSV_" + key
+        n.label = sock
+        g.links.new(n.outputs[0], gout.inputs[sock])
+        bone = "LP_" + key
+        xy = (("x", bone, 'LOC_X'), ("y", bone, 'LOC_Y'))
+        path = 'nodes["%s"].inputs[%d].default_value'
+        _kysh_lp_driver(g, path % (n.name, 0), -1, arm, "atan2(y, x) / (2 * pi) + 1.0", xy)
+        _kysh_lp_driver(g, path % (n.name, 1), -1, arm,
+                        "min(sqrt(x*x + y*y) / %.6f, 1.0)" % (_KYSH_LP_RADIUS * k), xy)
+        _kysh_lp_driver(g, path % (n.name, 2), -1, arm, "max(s, 0.0)", (("s", bone, 'SCALE_AVG'),))
+        y -= 180
+    rows = [(key, sock, "clamp(x / %.6f, 0.0, 1.0)" % (_KYSH_LP_SLIDE * k)) for key, _l, sock, _x, _y in _KYSH_LP_SLIDERS]
+    rows.append((_KYSH_LP_TOGGLE[0], _KYSH_LP_TOGGLE[1], "1.0 if x > %.6f else 0.0" % (_KYSH_LP_SWITCH * 0.5 * k)))
+    for key, sock, expr in rows:
+        g.interface.new_socket(sock, in_out='OUTPUT', socket_type='NodeSocketFloat')
+        n = _kysh_new_node(g, 'ShaderNodeValue', (0, y))
+        n.name = "VAL_" + key
+        n.label = sock
+        g.links.new(n.outputs[0], gout.inputs[sock])
+        _kysh_lp_driver(g, 'nodes["%s"].outputs[0].default_value' % n.name, -1, arm, expr,
+                        (("x", "LP_" + key, 'LOC_X'),))
+        y -= 120
+    return g
+
+
+def _kysh_lp_sockets():
+    return [w[2] for w in _KYSH_LP_WHEELS] + [s[2] for s in _KYSH_LP_SLIDERS] + [_KYSH_LP_TOGGLE[1]]
+
+
+def _kysh_lp_main_node(mat):
+    if mat is None or mat.node_tree is None:
+        return None
+    for n in mat.node_tree.nodes:
+        if n.type == 'GROUP' and n.node_tree is not None and "_D Map" in n.inputs and "Ambient Tint" in n.inputs:
+            return n
+    return None
+
+
+def _kysh_lp_is_target(mat):
+    return (mat is not None and not mat.get(_KYSH_ROLE) and _kysh_is_kythera(mat)
+            and _kysh_lp_main_node(mat) is not None)
+
+
+def _kysh_lp_wire(mat, group):
+    nt = mat.node_tree
+    main = _kysh_lp_main_node(mat)
+    node = next((n for n in nt.nodes if n.type == 'GROUP' and n.node_tree is not None
+                 and n.node_tree.name.startswith(_KYSH_LP_GROUP)), None)
+    if node is None:
+        node = nt.nodes.new('ShaderNodeGroup')
+        node.location = (main.location.x - 380, main.location.y + 260)
+    node.node_tree = group
+    node.name = node.label = _KYSH_LP_NODE
+    for sock in _kysh_lp_sockets():
+        if sock in node.outputs and sock in main.inputs:
+            nt.links.new(node.outputs[sock], main.inputs[sock])
+
+
+def _kysh_lp_seed(arm, mat):
+    #start the panel where the shader already is so adding it doesnt change the look one bit
+    main = _kysh_lp_main_node(mat)
+    if main is None:
+        return
+    k = _kysh_lp_unit(arm)
+    pbs = arm.pose.bones
+    for key, _l, sock, _x in _KYSH_LP_WHEELS:
+        inp = main.inputs.get(sock)
+        if inp is None or inp.is_linked:
+            continue
+        r, g_, b = tuple(inp.default_value)[:3]
+        h, s, v = colorsys.rgb_to_hsv(max(r, 0.0), max(g_, 0.0), max(b, 0.0))
+        pb = pbs["LP_" + key]
+        pb.location = (s * _KYSH_LP_RADIUS * k * math.cos(2 * math.pi * h),
+                       s * _KYSH_LP_RADIUS * k * math.sin(2 * math.pi * h), 0.0)
+        v = min(v, 2.0)
+        pb.scale = (v, v, v)
+    for key, _l, sock, _x, _y in _KYSH_LP_SLIDERS:
+        inp = main.inputs.get(sock)
+        if inp is not None and not inp.is_linked:
+            pbs["LP_" + key].location = (min(max(float(inp.default_value), 0.0), 1.0) * _KYSH_LP_SLIDE * k, 0.0, 0.0)
+    inp = main.inputs.get(_KYSH_LP_TOGGLE[1])
+    if inp is not None and not inp.is_linked:
+        pbs["LP_" + _KYSH_LP_TOGGLE[0]].location = (_KYSH_LP_SWITCH * k if inp.default_value else 0.0, 0.0, 0.0)
+
+
+def _kysh_lp_arm_candidates(obj):
+    arms = []
+    for m in obj.modifiers:
+        if m.type == 'ARMATURE' and m.object is not None and m.object.type == 'ARMATURE' and m.object not in arms:
+            arms.append(m.object)
+    p = obj.parent
+    while p is not None:
+        if p.type == 'ARMATURE' and p not in arms:
+            arms.append(p)
+        p = p.parent
+    return arms
+
+
+def _kysh_lp_arm_links(arm):
+    out = set()
+    p = arm.parent
+    while p is not None:
+        if p.type == 'ARMATURE':
+            out.add(p)
+        p = p.parent
+    cons = list(arm.constraints)
+    if arm.pose is not None:
+        for pb in arm.pose.bones:
+            cons.extend(pb.constraints)
+    for c in cons:
+        t = getattr(c, "target", None)
+        if t is not None and t != arm and t.type == 'ARMATURE':
+            out.add(t)
+    return out
+
+
+def _kysh_lp_char_map(objs):
+    #face rig n body rig = same girl, they get glued by constraints so we union em into one char
+    cands = {}
+    counts = {}
+    for obj in objs:
+        if not any(_kysh_lp_is_target(s.material) for s in obj.material_slots):
+            continue
+        arms = _kysh_lp_arm_candidates(obj)
+        if arms:
+            cands[obj] = arms
+        for a in arms:
+            counts[a] = counts.get(a, 0) + 1
+    root = {}
+
+    def find(a):
+        root.setdefault(a, a)
+        while root[a] != a:
+            root[a] = root[root[a]]
+            a = root[a]
+        return a
+
+    def union(a, b):
+        root[find(a)] = find(b)
+    for arms in cands.values():
+        for a in arms[1:]:
+            union(arms[0], a)
+    for a in list(counts):
+        find(a)
+        for b in _kysh_lp_arm_links(a):
+            if b in counts or _kysh_lp_has(b):
+                union(a, b)
+    clusters = {}
+    for a in list(root):
+        clusters.setdefault(find(a), []).append(a)
+    pick = {}
+    for members in clusters.values():
+        arm = next((a for a in members if _kysh_lp_has(a)), None)
+        if arm is None:
+            good = [a for a in members if _kysh_lp_head_bone(a)]
+            arm = max(good, key=lambda a: (counts.get(a, 0), len(a.data.bones))) if good else None
+        for a in members:
+            pick[a] = arm
+    out = {}
+    for obj, arms in cands.items():
+        arm = pick.get(find(arms[0])) or pick.get(arms[0])
+        if arm is not None:
+            out.setdefault(arm, []).append(obj)
+    return out
+
+
+def _kysh_lp_setup(context, objs, create=True):
+    built = 0
+    widgets = None
+    for arm, members in _kysh_lp_char_map(objs).items():
+        fresh = not _kysh_lp_has(arm)
+        if fresh and not create:
+            continue
+        mats = []
+        for obj in members:
+            for s in obj.material_slots:
+                if _kysh_lp_is_target(s.material) and s.material not in mats:
+                    mats.append(s.material)
+        if fresh:
+            k = _kysh_lp_calc_unit(arm)
+            if not _kysh_lp_in_edit(context, arm, _kysh_lp_bones(arm, k)):
+                continue
+            arm.pose.bones[_KYSH_LP_PANEL][_KYSH_LP_UNIT_PROP] = k
+            widgets = widgets or _kysh_lp_widgets()
+            _kysh_lp_pose(arm, widgets)
+            body = next((m for m in mats if m.name.startswith(_KYSH_BODY_PREFIX)), mats[0] if mats else None)
+            if body is not None:
+                _kysh_lp_seed(arm, body)
+            _kysh_lp_wheels(context, arm)
+            built += 1
+        group = _kysh_lp_group(arm) or _kysh_lp_build_group(arm)
+        for m in mats:
+            _kysh_lp_wire(m, group)
+    return built
+
+
+def _kysh_lp_rigs(context):
+    return [o for o in context.scene.objects if _kysh_lp_has(o)]
+
+
+def _kysh_lp_bake_values(arm):
+    k = _kysh_lp_unit(arm)
+    pbs = arm.pose.bones
+    vals = {}
+    for key, _l, sock, _x in _KYSH_LP_WHEELS:
+        pb = pbs.get("LP_" + key)
+        if pb is None:
+            continue
+        x, y = pb.location.x, pb.location.y
+        h = (math.atan2(y, x) / (2 * math.pi)) % 1.0
+        s = min(math.hypot(x, y) / (_KYSH_LP_RADIUS * k), 1.0)
+        v = max(sum(pb.scale) / 3.0, 0.0)
+        vals[sock] = colorsys.hsv_to_rgb(h, s, v) + (1.0,)
+    for key, _l, sock, _x, _y in _KYSH_LP_SLIDERS:
+        pb = pbs.get("LP_" + key)
+        if pb is not None:
+            vals[sock] = min(max(pb.location.x / (_KYSH_LP_SLIDE * k), 0.0), 1.0)
+    pb = pbs.get("LP_" + _KYSH_LP_TOGGLE[0])
+    if pb is not None:
+        vals[_KYSH_LP_TOGGLE[1]] = pb.location.x > _KYSH_LP_SWITCH * 0.5 * k
+    return vals
+
+
+def _kysh_lp_remove(context, arm):
+    group = _kysh_lp_group(arm)
+    vals = _kysh_lp_bake_values(arm)
+    if group is not None:
+        for mat in bpy.data.materials:
+            if mat.node_tree is None:
+                continue
+            nodes = [n for n in mat.node_tree.nodes if n.type == 'GROUP' and n.node_tree == group]
+            if not nodes:
+                continue
+            main = _kysh_lp_main_node(mat)
+            for n in nodes:
+                mat.node_tree.nodes.remove(n)
+            if main is not None:
+                #baking the panel values into the mat so removing it dont reset ur lighting
+                for sock, val in vals.items():
+                    inp = main.inputs.get(sock)
+                    if inp is not None:
+                        try:
+                            inp.default_value = val
+                        except (TypeError, ValueError):
+                            pass
+        bpy.data.node_groups.remove(group)
+    for ob in [o for o in arm.children if o.parent_type == 'BONE' and o.parent_bone.startswith("LP_")]:
+        bpy.data.objects.remove(ob, do_unlink=True)
+    names = set(_kysh_lp_bone_names())
+
+    def strip(ebs):
+        for eb in [eb for eb in ebs if eb.name in names]:
+            ebs.remove(eb)
+    _kysh_lp_in_edit(context, arm, strip)
+    for nm in (_KYSH_LP_BCOLL, _KYSH_LP_BCOLL_EXTRA):
+        bc = arm.data.collections_all.get(nm)
+        if bc is not None and not len(bc.bones):
+            arm.data.collections.remove(bc)
+    coll = bpy.data.collections.get("%s Light Panel" % arm.name)
+    if coll is not None and not len(coll.objects):
+        bpy.data.collections.remove(coll)
+    if not any(_kysh_lp_has(o) for o in bpy.data.objects):
+        for nm in ("LP_WGT_Panel", "LP_WGT_Picker", "LP_WGT_Knob", "LP_WGT_Switch"):
+            ob = bpy.data.objects.get(nm)
+            if ob is not None:
+                me = ob.data
+                bpy.data.objects.remove(ob, do_unlink=True)
+                if me is not None and me.users == 0:
+                    bpy.data.meshes.remove(me)
+        wgt = bpy.data.collections.get(_KYSH_LP_WGT_COLL)
+        if wgt is not None and not len(wgt.objects):
+            bpy.data.collections.remove(wgt)
+
+
+def _kysh_lp_auto():
+    prefs = _kysh_prefs()
+    return prefs.auto_light_panel if prefs is not None else True
+
+
+_KYSH_LAST = {"lp": 0, "lp_err": ""}
+
+
 def _kysh_report(op, total, faces):
     msg = "Converted %d material slot(s)" % total
     if faces:
         msg += ", set up face vectors on %d object(s)" % faces
+    if _KYSH_LAST["lp"]:
+        msg += ", added %d light panel(s)" % _KYSH_LAST["lp"]
     op.report({'INFO'}, msg)
+    if _KYSH_LAST["lp_err"]:
+        op.report({'WARNING'}, "Light panel skipped: %s" % _KYSH_LAST["lp_err"])
 
 
 #operators
@@ -2002,7 +2867,13 @@ class JIDEEH_OT_kythera_import_fbx(Operator, ImportHelper):
         try:
             bpy.ops.import_scene.fbx(filepath=self.filepath)
         except RuntimeError as e:
-            self.report({'ERROR'}, "FBX import failed: %s" % e)
+            #blender's importer dies halfway on some rips n leaves a pile of half-built junk, sweep it
+            _kysh_delete_objects([o for o in bpy.data.objects if o not in before])
+            lines = [ln.strip() for ln in str(e).splitlines()
+                     if ln.strip() and not ln.strip().startswith(("Location:", "File ", "~", "^"))]
+            last = next((ln for ln in reversed(lines) if "Error" in ln), lines[-1] if lines else "unknown error")
+            self.report({'ERROR'}, "Blender's FBX importer failed on this file (%s). "
+                                   "Nothing was changed, try re-exporting the FBX" % last)
             return {'CANCELLED'}
         new_objs = [o for o in bpy.data.objects if o not in before and o.type == 'MESH']
         total, faces, err = _kysh_apply_from_file(context, shader, new_objs,
@@ -2153,6 +3024,74 @@ class JIDEEH_OT_kythera_fix_colorspace(Operator):
     def execute(self, context):
         n = _kysh_fix_all_colorspaces()
         self.report({'INFO'}, "Set %d image(s) to Non-Color" % n)
+        return {'FINISHED'}
+
+
+class JIDEEH_OT_kythera_add_light_panel(Operator):
+    bl_idname = "jideeh.kythera_add_light_panel"
+    bl_label = "Add Light Panel"
+    bl_description = ("Add the Light Panel rig next to each character's head: color wheels and sliders "
+                      "that drive Ambient, Lit, Shadow, SSS and Rim on every Kythera material")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        n = _kysh_lp_setup(context, _kysh_targets(context), create=True)
+        if not n and not _kysh_lp_rigs(context):
+            self.report({'WARNING'}, "No armature with a head bone drives a Kythera-shaded mesh")
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Added %d light panel(s), rewired the rest" % n)
+        return {'FINISHED'}
+
+
+class JIDEEH_OT_kythera_remove_light_panel(Operator):
+    bl_idname = "jideeh.kythera_remove_light_panel"
+    bl_label = "Remove Light Panel"
+    bl_description = ("Remove the Light Panel bones, wheels and controls. "
+                      "Current panel colors and sliders are baked into the materials first")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    armature: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        rigs = [o for o in _kysh_lp_rigs(context) if not self.armature or o.name == self.armature]
+        for arm in rigs:
+            _kysh_lp_remove(context, arm)
+        self.report({'INFO'}, "Removed %d light panel(s)" % len(rigs))
+        return {'FINISHED'}
+
+
+class JIDEEH_OT_kythera_pose_light_panel(Operator):
+    bl_idname = "jideeh.kythera_pose_light_panel"
+    bl_label = "Pose Light Panel"
+    bl_description = "Jump into Pose Mode on the rig with only the Light Panel controls selected"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    armature: StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
+
+    def execute(self, context):
+        arm = bpy.data.objects.get(self.armature) if self.armature else next(iter(_kysh_lp_rigs(context)), None)
+        if not _kysh_lp_has(arm) or arm.name not in context.view_layer.objects:
+            self.report({'WARNING'}, "No light panel rig found")
+            return {'CANCELLED'}
+        if context.object is not None and context.object.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        for o in context.view_layer.objects:
+            o.select_set(False)
+        arm.hide_set(False)
+        arm.select_set(True)
+        context.view_layer.objects.active = arm
+        bc = arm.data.collections_all.get(_KYSH_LP_BCOLL)
+        if bc is not None:
+            bc.is_visible = True
+        bpy.ops.object.mode_set(mode='POSE')
+        names = set(_kysh_lp_bone_names())
+        for pb in arm.pose.bones:
+            want = pb.name in names and pb.name != _KYSH_LP_PANEL and not pb.name.startswith("LP_Anchor_")
+            #5.0 moved bone selection onto the pose bone, older blender still keeps it on Bone
+            if hasattr(pb, "select"):
+                pb.select = want
+            else:
+                pb.bone.select = want
         return {'FINISHED'}
 
 
@@ -2396,7 +3335,7 @@ def _kysh_reload_addon():
     saved = {}
     prefs = _kysh_prefs()
     if prefs is not None:
-        for key in ("shader_path", "use_shader_cache", "auto_check", "auto_install",
+        for key in ("shader_path", "use_shader_cache", "auto_light_panel", "auto_check", "auto_install",
                     "include_prerelease", "check_interval_hours", "last_check"):
             saved[key] = getattr(prefs, key)
     addon_utils.disable(name, default_set=True)  #brb
@@ -2524,12 +3463,18 @@ class KytheraShaderPreferences(AddonPreferences):
         description="Skip the file browser on Import Kythera's Shader once a file was picked",
         default=True,
     )
+    auto_light_panel: BoolProperty(
+        name="Add Light Panel on import",
+        description="Build the Light Panel rig next to the character's head whenever shaders are imported",
+        default=True,
+    )
 
     def draw(self, context):
         layout = self.layout
         sbox = layout.box()
         sbox.label(text="Shader file", icon='BLENDER')
         sbox.prop(self, "use_shader_cache")
+        sbox.prop(self, "auto_light_panel")
         row = sbox.row(align=True)
         row.prop(self, "shader_path", text="")
         row.operator("jideeh.kythera_clear_cache", text="", icon='X')
@@ -2608,6 +3553,24 @@ class JIDEEH_PT_kythera_shader(Panel):
                 box.prop(sun, "rotation_euler", text="Direction")
                 box.prop(sun.data, "energy")
             box.operator("jideeh.kythera_setup_face", icon='FACESEL')
+            lp = box.column(align=True)
+            lp.label(text="Light Panel", icon='COLOR')
+            rigs = _kysh_lp_rigs(context)
+            for arm in rigs:
+                row = lp.row(align=True)
+                row.label(text=arm.name, icon='ARMATURE_DATA')
+                bc = arm.data.collections_all.get(_KYSH_LP_BCOLL)
+                if bc is not None:
+                    row.prop(bc, "is_visible", text="", icon='HIDE_OFF' if bc.is_visible else 'HIDE_ON', emboss=False)
+                op = row.operator("jideeh.kythera_pose_light_panel", text="", icon='POSE_HLT')
+                op.armature = arm.name
+                op = row.operator("jideeh.kythera_remove_light_panel", text="", icon='X')
+                op.armature = arm.name
+            lp.operator("jideeh.kythera_add_light_panel",
+                        text="Rewire Light Panel" if rigs else "Add Light Panel", icon='ADD')
+            prefs = _kysh_prefs()
+            if prefs is not None:
+                lp.prop(prefs, "auto_light_panel", text="Add on import")
 
         box, expanded = _kysh_draw_subpanel(menu, scn, "kythera_shader_show_outlines", "Outlines", 'MOD_SOLIDIFY')
         if expanded:
@@ -2661,6 +3624,9 @@ _KYSH_CLASSES = (
     JIDEEH_OT_kythera_select_unconverted,
     JIDEEH_OT_kythera_purge_old,
     JIDEEH_OT_kythera_fix_colorspace,
+    JIDEEH_OT_kythera_add_light_panel,
+    JIDEEH_OT_kythera_remove_light_panel,
+    JIDEEH_OT_kythera_pose_light_panel,
     JIDEEH_OT_kythera_check_update,
     JIDEEH_OT_kythera_install_update,
     JIDEEH_OT_kythera_reload_addon,
